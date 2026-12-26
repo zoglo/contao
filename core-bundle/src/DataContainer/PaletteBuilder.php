@@ -16,6 +16,7 @@ use Contao\CoreBundle\Exception\AccessDeniedException;
 use Contao\CoreBundle\Framework\ContaoFramework;
 use Contao\CoreBundle\Security\ContaoCorePermissions;
 use Contao\DataContainer;
+use Contao\DC_Table;
 use Contao\StringUtil;
 use Contao\System;
 use Doctrine\DBAL\Connection;
@@ -42,11 +43,11 @@ class PaletteBuilder
     public function getPalette(string $table, int $id, DataContainer $dc): string
     {
         $palette = $GLOBALS['TL_DCA'][$table]['palettes']['default'] ?? '';
+        $subpalettes = [];
 
         // Check whether there are selector fields
         if (!empty($GLOBALS['TL_DCA'][$table]['palettes']['__selector__'])) {
             $sValues = [];
-            $subpalettes = [];
 
             try {
                 $currentRow = $dc->getCurrentRecord($id, $table);
@@ -118,11 +119,13 @@ class PaletteBuilder
                     break;
                 }
             }
+        }
 
-            // Include sub-palettes
-            foreach ($subpalettes as $k => $v) {
-                $palette = preg_replace('/\b'.preg_quote($k, '/').'\b/i', $k.',['.$k.'],'.$v.',[EOF]', $palette);
-            }
+        [$palette, $subpalettes] = self::expandFieldGroups($palette, $table, $subpalettes);
+
+        // Include sub-palettes
+        foreach ($subpalettes as $k => $v) {
+            $palette = preg_replace('/\b'.preg_quote($k, '/').'\b/i', $k.',['.$k.'],'.$v.',[EOF]', $palette);
         }
 
         // Call onpalette_callback
@@ -148,7 +151,7 @@ class PaletteBuilder
      *     fields: array<int, string>
      * }>
      */
-    public function getBoxes(string $palette, string $table, bool $addMetaFields = false): array
+    public function getBoxes(string $palette, string $table, bool $addMetaFields = false, array|null $selectedFields = null): array
     {
         $boxes = [];
         $fieldsetStates = $this->getFieldsetStates($table);
@@ -156,6 +159,10 @@ class PaletteBuilder
         // Add meta fields if the current user is an administrator
         if ($addMetaFields && $this->security->isGranted('ROLE_ADMIN')) {
             $adminFields = $this->getAdminFields($table);
+
+            if (null !== $selectedFields) {
+                $adminFields = array_values(array_intersect($adminFields, $selectedFields));
+            }
 
             if ([] !== $adminFields) {
                 $boxes[-1] = [
@@ -167,8 +174,6 @@ class PaletteBuilder
         }
 
         foreach (StringUtil::trimsplit(';', $palette) as $k => $v) {
-            $emptyCount = 1;
-
             $boxes[$k] = [
                 'key' => '',
                 'class' => '',
@@ -196,14 +201,15 @@ class PaletteBuilder
                     continue;
                 }
 
-                if (preg_match('/^\[.*]$/', $vv)) {
-                    // Do not count subpalette start/stop markers when checking if box is empty
-                    ++$emptyCount;
-                } elseif (
-                    !\is_array($GLOBALS['TL_DCA'][$table]['fields'][$vv] ?? null)
-                    || (
-                        DataContainer::isFieldExcluded($table, $vv)
-                        && !$this->security->isGranted(ContaoCorePermissions::USER_CAN_EDIT_FIELD_OF_TABLE, $table.'::'.$vv)
+                if (
+                    !preg_match('/^\[.*]$/', $vv)
+                    && (
+                        !\is_array($GLOBALS['TL_DCA'][$table]['fields'][$vv] ?? null)
+                        || (null !== $selectedFields && !\in_array($vv, $selectedFields, true))
+                        || (
+                            DataContainer::isFieldExcluded($table, $vv)
+                            && !$this->security->isGranted(ContaoCorePermissions::USER_CAN_EDIT_FIELD_OF_TABLE, $table.'::'.$vv)
+                        )
                     )
                 ) {
                     // Skip the field if it does not exist or is excluded for current user
@@ -213,13 +219,83 @@ class PaletteBuilder
                 $boxes[$k]['fields'][] = $vv;
             }
 
+            $boxes[$k]['fields'] = $this->removeRedundantFieldGroups($boxes[$k]['fields'], $table);
+
             // Unset a box if it does not contain any fields
-            if (\count($boxes[$k]['fields']) < $emptyCount) {
+            if (!array_any($boxes[$k]['fields'], static fn (string $field) => !preg_match('/^\[.*]$/', $field))) {
                 unset($boxes[$k]);
             }
         }
 
         return $boxes;
+    }
+
+    /**
+     * @return array{0: string, 1: array<string, string>}
+     */
+    public static function expandFieldGroups(string $palette, string $table, array $subpalettes = []): array
+    {
+        $names = StringUtil::trimsplit('[,;]', implode(',', [$palette, ...array_values($subpalettes)]));
+        $groups = [];
+
+        foreach (self::getFieldGroups($table) as $group) {
+            if ([] !== ($placed = array_values(array_unique(array_intersect($names, $group))))) {
+                $groups[$placed[0]] = array_values(array_unique([...$placed, ...$group]));
+            }
+        }
+
+        if ([] === $groups) {
+            return [$palette, $subpalettes];
+        }
+
+        $members = array_merge(...array_values($groups));
+        $addMarkers = is_a(DataContainer::getDriverForTable($table) ?? '', DC_Table::class, true);
+
+        $expand = static function (string $palette) use (&$groups, $members, $addMarkers): string {
+            $boxes = [];
+
+            foreach (StringUtil::trimsplit(';', $palette) as $box) {
+                $fields = [];
+
+                foreach (StringUtil::trimsplit(',', $box) as $name) {
+                    if (isset($groups[$name])) {
+                        array_push($fields, ...($addMarkers ? ['[group_'.$name.']', ...$groups[$name], '[EOF]'] : $groups[$name]));
+                        unset($groups[$name]);
+                    } elseif (!\in_array($name, $members, true)) {
+                        $fields[] = $name;
+                    }
+                }
+
+                $boxes[] = implode(',', $fields);
+            }
+
+            return implode(';', $boxes);
+        };
+
+        return [$expand($palette), array_map($expand, $subpalettes)];
+    }
+
+    /**
+     * @return array{label: string, class: string}|null
+     */
+    public function getFieldGroup(string $marker, string $table): array|null
+    {
+        if (!preg_match('/^\[group_(.+)]$/', $marker, $matches)) {
+            return null;
+        }
+
+        $config = $GLOBALS['TL_DCA'][$table]['fields'][$matches[1]] ?? null;
+
+        if (!isset(self::getFieldGroups($table)[$config['eval']['group'] ?? ''])) {
+            return null;
+        }
+
+        $classes = StringUtil::trimsplit(' ', $config['eval']['tl_class'] ?? '');
+
+        return [
+            'label' => ((array) ($config['label'] ?? null))[0] ?? $matches[1],
+            'class' => implode(' ', preg_grep('/^(w\d+|clr|long)$/', $classes)),
+        ];
     }
 
     /**
@@ -243,6 +319,43 @@ class PaletteBuilder
         }
 
         return array_filter($return);
+    }
+
+    private static function getFieldGroups(string $table): array
+    {
+        $groups = [];
+
+        foreach ($GLOBALS['TL_DCA'][$table]['fields'] ?? [] as $name => $config) {
+            if ($group = $config['eval']['group'] ?? null) {
+                $groups[$group][] = $name;
+            }
+        }
+
+        return array_filter($groups, static fn (array $fields) => \count($fields) > 1);
+    }
+
+    private function removeRedundantFieldGroups(array $fields, string $table): array
+    {
+        $return = [];
+        $markers = [];
+
+        foreach ($fields as $field) {
+            if ('[EOF]' === $field) {
+                $start = array_pop($markers);
+
+                if (null !== $start && \count($return) - $start <= 2 && null !== $this->getFieldGroup($return[$start], $table)) {
+                    array_splice($return, $start, 1);
+
+                    continue;
+                }
+            } elseif (preg_match('/^\[.*]$/', $field)) {
+                $markers[] = \count($return);
+            }
+
+            $return[] = $field;
+        }
+
+        return $return;
     }
 
     private function getFieldsetStates(string $table): array

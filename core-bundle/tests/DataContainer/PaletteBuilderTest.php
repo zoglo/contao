@@ -15,6 +15,7 @@ namespace Contao\CoreBundle\Tests\DataContainer;
 use Contao\CoreBundle\DataContainer\PaletteBuilder;
 use Contao\CoreBundle\Exception\AccessDeniedException;
 use Contao\CoreBundle\Tests\TestCase;
+use Contao\DC_File;
 use Contao\DC_Table;
 use Doctrine\DBAL\Connection;
 use Doctrine\DBAL\Schema\Column;
@@ -204,6 +205,86 @@ class PaletteBuilderTest extends TestCase
             ],
             ['type' => 'foo', 'bar' => 'baz'],
         ];
+
+        yield 'Adds the other fields of a group next to the first one' => [
+            '{foo_legend},foo,[group_bar],bar,baz,box,[EOF]',
+            [
+                'config' => ['dataContainer' => DC_Table::class],
+                'palettes' => ['default' => '{foo_legend},foo,bar'],
+                'fields' => [
+                    'foo' => [],
+                    'bar' => ['eval' => ['group' => 'my-group']],
+                    'baz' => ['eval' => ['group' => 'my-group']],
+                    'box' => ['eval' => ['group' => 'my-group']],
+                ],
+            ],
+            null,
+        ];
+
+        yield 'Keeps the palette order of grouped fields and does not duplicate them' => [
+            '[group_baz],baz,bar,[EOF],foo,[foo],box,[EOF]',
+            [
+                'config' => ['dataContainer' => DC_Table::class],
+                'palettes' => [
+                    '__selector__' => ['foo'],
+                    'default' => 'baz,bar,foo',
+                ],
+                'subpalettes' => ['foo' => 'baz,box'],
+                'fields' => [
+                    'foo' => ['inputType' => 'checkbox'],
+                    'bar' => ['eval' => ['group' => 'my-group']],
+                    'baz' => ['eval' => ['group' => 'my-group']],
+                    'box' => [],
+                ],
+            ],
+            ['foo' => '1'],
+        ];
+
+        yield 'Ignores groups with a single field' => [
+            'foo,baz',
+            [
+                'config' => ['dataContainer' => DC_Table::class],
+                'palettes' => ['default' => 'foo,baz'],
+                'fields' => [
+                    'foo' => [],
+                    'bar' => [],
+                    'baz' => ['eval' => ['group' => 'my-group']],
+                ],
+            ],
+            null,
+        ];
+
+        yield 'Adds grouped fields without markers if the driver is not DC_Table' => [
+            'foo,bar,baz',
+            [
+                'config' => ['dataContainer' => DC_File::class],
+                'palettes' => ['default' => 'foo,bar'],
+                'fields' => [
+                    'bar' => ['eval' => ['group' => 'my-group']],
+                    'baz' => ['eval' => ['group' => 'my-group']],
+                ],
+            ],
+            null,
+        ];
+
+        yield 'Supports selectors in field groups and field groups in subpalettes' => [
+            '[group_bar],bar,[bar],[group_one],one,two,[EOF],[EOF],baz,[EOF]',
+            [
+                'config' => ['dataContainer' => DC_Table::class],
+                'palettes' => [
+                    '__selector__' => ['bar'],
+                    'default' => 'bar',
+                ],
+                'subpalettes' => ['bar' => 'one'],
+                'fields' => [
+                    'bar' => ['inputType' => 'checkbox', 'eval' => ['group' => 'my-group']],
+                    'baz' => ['eval' => ['group' => 'my-group']],
+                    'one' => ['eval' => ['group' => 'other']],
+                    'two' => ['eval' => ['group' => 'other']],
+                ],
+            ],
+            ['bar' => '1'],
+        ];
     }
 
     public function testCatchesAccessDeniedOnCurrentRecord(): void
@@ -235,8 +316,31 @@ class PaletteBuilderTest extends TestCase
         unset($GLOBALS['TL_DCA']);
     }
 
+    public function testGetFieldGroup(): void
+    {
+        $GLOBALS['TL_DCA']['tl_foo']['fields'] = [
+            'foo' => ['label' => ['Foo', 'Help text'], 'eval' => ['group' => 'my-group', 'tl_class' => 'w50 clr wizard']],
+            'bar' => ['eval' => ['group' => 'my-group']],
+            'baz' => ['eval' => ['group' => 'single']],
+        ];
+
+        $paletteBuilder = new PaletteBuilder(
+            $this->createContaoFrameworkStub(),
+            $this->createStub(RequestStack::class),
+            $this->createStub(Security::class),
+            $this->createStub(Connection::class),
+        );
+
+        $this->assertSame(['label' => 'Foo', 'class' => 'w50 clr'], $paletteBuilder->getFieldGroup('[group_foo]', 'tl_foo'));
+        $this->assertNull($paletteBuilder->getFieldGroup('[group_baz]', 'tl_foo'));
+        $this->assertNull($paletteBuilder->getFieldGroup('[group_my-group]', 'tl_foo'));
+        $this->assertNull($paletteBuilder->getFieldGroup('[foo]', 'tl_foo'));
+
+        unset($GLOBALS['TL_DCA']);
+    }
+
     #[DataProvider('getBoxesValues')]
-    public function testGetBoxes(array $expected, array $dca, string $palette, array $fieldsetStates = [], array $tableColumns = [], bool $isGranted = false): void
+    public function testGetBoxes(array $expected, array $dca, string $palette, array $fieldsetStates = [], array $tableColumns = [], bool $isGranted = false, array|null $selectedFields = null): void
     {
         $GLOBALS['TL_DCA']['tl_foo'] = $dca;
 
@@ -253,7 +357,7 @@ class PaletteBuilderTest extends TestCase
             $this->mockConnectionWithTableColumns($tableColumns),
         );
 
-        $this->assertSame($expected, $paletteBuilder->getBoxes($palette, 'tl_foo', [] !== $tableColumns));
+        $this->assertSame($expected, $paletteBuilder->getBoxes($palette, 'tl_foo', [] !== $tableColumns, $selectedFields));
 
         unset($GLOBALS['TL_DCA']);
     }
@@ -577,6 +681,50 @@ class PaletteBuilderTest extends TestCase
                 new Column('sorting', Type::getType(Types::INTEGER)),
             ],
             true,
+        ];
+
+        yield 'Only returns the selected fields' => [
+            [
+                1 => [
+                    'key' => '',
+                    'class' => '',
+                    'fields' => ['bar', 'baz', '[baz]', '[EOF]'],
+                ],
+            ],
+            [
+                'fields' => [
+                    'foo' => ['eval' => ['group' => 'my-group']],
+                    'bar' => ['eval' => ['group' => 'my-group']],
+                    'baz' => [],
+                    'one' => [],
+                ],
+            ],
+            'one;[group_foo],foo,bar,[EOF],baz,[baz],one,[EOF]',
+            [],
+            [],
+            false,
+            ['bar', 'baz'],
+        ];
+
+        yield 'Removes the markers of field groups with less than two fields' => [
+            [
+                [
+                    'key' => '',
+                    'class' => '',
+                    'fields' => ['[group_foo]', 'foo', 'bar', '[EOF]', 'one', '[foo]', '[EOF]'],
+                ],
+            ],
+            [
+                'fields' => [
+                    'foo' => ['eval' => ['group' => 'a']],
+                    'bar' => ['eval' => ['group' => 'a']],
+                    'one' => ['eval' => ['group' => 'b']],
+                    'two' => ['exclude' => true, 'eval' => ['group' => 'b']],
+                    'three' => ['exclude' => true, 'eval' => ['group' => 'c']],
+                    'four' => ['exclude' => true, 'eval' => ['group' => 'c']],
+                ],
+            ],
+            '[group_foo],foo,bar,[EOF],[group_one],one,two,[EOF],[group_three],three,four,[EOF],[foo],[EOF];[group_three],three,four,[EOF]',
         ];
     }
 
